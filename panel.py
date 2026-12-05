@@ -62,6 +62,8 @@ PRINT_PORT = _env_port("PRINT_PORT", 9100)
 WEB_PORT = _env_port("WEB_PORT", 8910)
 USB_TIMEOUT_MS = 8000        # 单次 bulk 写超时：打印机忙/在睡眠时会 NAK，太短容易误判失败
 WRITE_RETRY_MAX = 5          # 同一块数据最多重试几次（1/2/4/8 秒退避，中途还会重连唤醒）
+WRITE_RETRY_BUSY = 60        # 已经发出去一截、打印机在打印只是缓冲满：给它这么多次等待机会
+WRITE_BUSY_WAIT_MAX = 5      # 缓冲满等待时每轮最多睡几秒（大文件常常连续几百秒都在等）
 WRITE_RECONNECT_AT = 2       # 第几次超时后尝试重连唤醒打印机（USB 重新枚举常能把睡眠中的机器叫醒）
 CHUNK_SIZE = 4096
 JOB_KEEP_MIN = 100
@@ -1283,6 +1285,11 @@ class UsbPrinter(object):
                         log("未检测到打印机 %s" % device_label())
                     return False
                 if self._open_once(cur, silent=silent):
+                    # 连上就把端口自动挂起关掉，别让内核再把打印机挂睡
+                    try:
+                        usb_port_keep_on()
+                    except Exception:
+                        pass
                     return True
                 try:
                     usb.util.dispose_resources(cur)
@@ -1367,10 +1374,20 @@ class UsbPrinter(object):
 
         调用方必须已经持有 io_lock（connect() 会自己取锁，在这里调会死锁）。
         """
+        # 先发一次 USB 端口复位：比单纯重新枚举更狠，能把被主机挂起、
+        # 或自己睡死但还挂在总线上的打印机拽回来。老内核/部分设备会报
+        # operation not supported，忽略即可，后面照常重连。
+        old_dev = self.dev
         try:
             self._close()
         except Exception:
             pass
+        if old_dev is not None:
+            try:
+                old_dev.reset()
+                log("已向打印机发送 USB 端口复位")
+            except Exception as exc:
+                log("USB 端口复位未成功（忽略，继续重连）：%s" % exc)
         try:
             cur = self._find_dev()
         except Exception as exc:
@@ -1393,6 +1410,10 @@ class UsbPrinter(object):
             while offset < total:
                 buf = data[offset:offset + CHUNK_SIZE]
                 retry = 0
+                # 已经写出去一部分 = 打印机正在打，只是缓冲区满了不收货（大文件几乎必然遇到）。
+                # 这种情况不能按“睡眠/离线”处理：既不能 55 秒就判失败，更不能 reset 设备，
+                # 否则正在打的这单直接废掉。只有一字节都没进去时才可能是打印机在睡眠。
+                busy = offset > 0
                 while True:
                     if self.ep_out is None:
                         # 重连把句柄清掉了又没连回来：别再拿 None 去写，直接交给守护线程
@@ -1407,10 +1428,26 @@ class UsbPrinter(object):
                         break
                     except Exception as exc:
                         retry += 1
-                        if retry > WRITE_RETRY_MAX:
+                        limit = WRITE_RETRY_BUSY if busy else WRITE_RETRY_MAX
+                        if retry > limit:
                             self._fail_write(exc, tried=retry)
                             raise RuntimeError("写入 USB 失败：%s" % exc)
                         if self._is_timeout(exc):
+                            if busy:
+                                # 打印机只是缓冲区满、正在吐纸：干等它把数据取走，别动设备
+                                if retry % 10 == 0:
+                                    try:
+                                        if self._find_dev() is None:
+                                            self._fail_write(exc, tried=retry)
+                                            raise RuntimeError("写入 USB 失败：打印中途设备从总线上消失（%s）" % exc)
+                                    except RuntimeError:
+                                        raise
+                                    except Exception:
+                                        pass
+                                    log("打印机缓冲已满，仍在打印（已发送 %s / %s），继续等待取数据（第 %d 次）"
+                                        % (fmt_bytes(offset), fmt_bytes(total), retry))
+                                time.sleep(min(WRITE_BUSY_WAIT_MAX, 2 ** (retry - 1)))
+                                continue
                             # 打印机侧不收数据（缓冲满 / 睡眠 / 缓冲还在处理上一单）：
                             # 先按 1、2、4、8 秒退避，中途重连一次，USB 重新枚举通常能把它叫醒
                             if retry >= WRITE_RECONNECT_AT and retry % WRITE_RECONNECT_AT == 0:
@@ -2000,6 +2037,7 @@ offline_since = None
 offline_alerted = False
 connect_fail_streak = 0
 usb_rescan_last = 0.0
+_usb_keepawake_hint = False
 
 
 def usb_rescan(force=False, reason=""):
@@ -2023,6 +2061,89 @@ def usb_rescan(force=False, reason=""):
         return False
     log("已请求内核重新扫描 PCI/USB 总线%s" % ("（%s）" % reason if reason else ""))
     return True
+
+
+def usb_port_keep_on(silent=True):
+    """把打印机所在 USB 端口的“自动挂起”关掉。
+
+    打印机一睡，Bulk OUT 就一直 Errno 110；此时重新枚举能“连上”，但写不进去。
+    常见根因是内核把端口 autosuspend 了（USB 进 suspend 后设备跟着停机），
+    所以这里直接把 /sys 里对应节点的 power/control 改成 on，
+    autosuspend_delay_ms 改成 -1，顺便把 usbcore 的全局默认也关掉。
+    需要容器内 /sys 可写（compose 里挂 - /sys:/sys:rw），不可写只提示一次。
+    """
+    global _usb_keepawake_hint
+    if VID is None or PID is None:
+        return False
+    want_v = "%04x" % VID
+    want_p = "%04x" % PID
+    base = "/sys/bus/usb/devices"
+    try:
+        nodes = os.listdir(base)
+    except Exception as exc:
+        if not silent and not _usb_keepawake_hint:
+            _usb_keepawake_hint = True
+            log("无法读取 %s（%s），跳过 USB 端口保活" % (base, exc))
+        return False
+
+    targets = []
+    for node in nodes:
+        path = os.path.join(base, node)
+        if not os.path.isdir(path):
+            continue
+        try:
+            with open(os.path.join(path, "idVendor")) as fh:
+                v = fh.read().strip().lower()
+            with open(os.path.join(path, "idProduct")) as fh:
+                p = fh.read().strip().lower()
+        except Exception:
+            continue
+        if v != want_v or p != want_p:
+            continue
+        targets.append(path)
+        # 同一台设备的接口节点，例如 1-1:1.0
+        try:
+            for sub in os.listdir(path):
+                sp = os.path.join(path, sub)
+                if ":" in sub and os.path.isdir(sp):
+                    targets.append(sp)
+        except Exception:
+            pass
+        # 它插的那个 Hub 端口（父节点），也给关掉
+        parent = os.path.dirname(path)
+        if parent and parent != base:
+            targets.append(parent)
+
+    if not targets:
+        return False
+
+    touched = 0
+    for path in targets:
+        for name, val in (("control", "on"), ("autosuspend_delay_ms", "-1")):
+            fp = os.path.join(path, "power", name)
+            if not os.path.exists(fp):
+                continue
+            try:
+                with open(fp, "w") as fh:
+                    fh.write(val)
+                touched += 1
+            except Exception:
+                pass
+    try:
+        with open("/sys/module/usbcore/parameters/autosuspend", "w") as fh:
+            fh.write("-1")
+    except Exception:
+        pass
+
+    if touched:
+        if not _usb_keepawake_hint:
+            _usb_keepawake_hint = True
+            log("已关闭打印机 USB 端口的自动挂起（power/control=on），防止打印机被主机挂起后睡死")
+        return True
+    if not silent and not _usb_keepawake_hint:
+        _usb_keepawake_hint = True
+        log("USB 端口保活未生效：/sys 不可写。给容器加上挂载 - /sys:/sys:rw 后重启即可自动关闭自动挂起")
+    return False
 
 
 def restart_self(force=False):
@@ -4743,6 +4864,10 @@ if __name__ == "__main__":
         log("尚未设置访问密码：请打开 http://%s:%d 按提示设置" % (_ip, WEB_PORT))
     else:
         log("尚未设置访问密码：请打开 http://本机IP:%d 按提示设置" % WEB_PORT)
+    try:
+        usb_port_keep_on(silent=False)
+    except Exception:
+        pass
     printer.connect()
     threading.Thread(target=print_server_loop, daemon=True).start()
     threading.Thread(target=watcher_loop, daemon=True).start()

@@ -22,6 +22,10 @@ services:
       # 面板代码直接挂载：以后改了 panel.py 只要 restart 容器就生效，
       # 不需要重新 build 镜像（NAS 上拉 debian 基础镜像经常 401/超时）
       - ./panel.py:/app/panel.py:ro
+      # 端口保活：让容器能改 /sys 里 USB 端口的 power/control，
+      # 关掉内核自动挂起，避免打印机被主机挂起后睡死写不进去。
+      # 没有这行时程序只会打一条提示，不影响其他功能。
+      - /sys:/sys:rw
     environment:
       - TZ=Asia/Shanghai
       # host 模式下端口就是 NAS 的 9100 / 8910；
