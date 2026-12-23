@@ -75,6 +75,7 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 JOBS_PATH = os.path.join(DATA_DIR, "jobs.json")
 STATS_PATH = os.path.join(DATA_DIR, "stats.json")
 LOG_PATH = os.path.join(DATA_DIR, "panel.log")
+SPOOL_DIR = os.path.join(DATA_DIR, "spool")   # 客户端任务先落盘，再由单线程按序写给 USB，避免慢速打印把客户端连接顶成 RST
 LOG_KEEP_LINES = 3000          # 启动时从日志文件载入最近多少行
 LOG_FILE_LIMIT = 1024 * 1024   # 日志文件超过 1 MB 就压缩回最近 LOG_KEEP_LINES 行
 PUSH_API = "https://www.pushplus.plus/send"
@@ -107,6 +108,11 @@ lock = threading.RLock()
 cfg_lock = threading.RLock()
 jobs_lock = threading.RLock()
 job_lock = threading.Lock()   # 同一时刻只允许一个任务占用 USB：两个任务交替写会把数据流搅乱
+# 已完整接收、等待打印的任务队列（FIFO）。上传线程只负责把数据落盘并入队，
+# 真正写 USB 的只有 print_spool_worker 一个线程，保证顺序且不会边收边堵客户端。
+spool_queue = collections.deque()
+spool_cond = threading.Condition()
+spool_seq = 0                 # 入队序号，仅用于日志里的排队位置
 jobs = collections.deque(maxlen=JOB_KEEP)
 
 state = {
@@ -1906,7 +1912,54 @@ def notify_job_fail(peer, err, size):
     )
 
 
+def _remove_spool(path):
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def finish_job(record, started, total, ok, err=""):
+    """任务收尾统一处理：耗时/大小/结果落库、统计、日志。
+
+    上传阶段失败和真正写 USB 失败都走这里，保证 jobs/统计/日志口径一致。
+    """
+    record["size"] = total
+    record["seconds"] = round(time.time() - started, 2)
+    record["ok"] = ok
+    if ok and total == 0:
+        record["msg"] = "空任务（客户端没有发送数据）"
+    elif ok:
+        record["msg"] = "成功"
+    elif err:
+        record["msg"] = err
+    with lock:
+        if ok and total:
+            state["jobs"] += 1
+            state["bytes"] += total
+            state["last_job_size"] = total
+        state["last_job_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    save_jobs()
+    save_totals()
+    if ok and total == 0:
+        log("打印任务结束：来源 %s，客户端未发送任何数据，按空任务忽略" % record.get("ip", ""))
+    else:
+        bump_daily(ok, total, ip=record.get("ip", ""), host=record.get("host", ""))
+        log("打印任务结束：来源 %s，数据 %d 字节，结果 %s"
+            % (record.get("ip", ""), total, "成功" if ok else "失败"))
+
+
 def handle_job(conn, addr):
+    """接收一个 RAW 连接：先把数据完整落到 spool 文件，再入打印队列。
+
+    不能边收边写 USB：打印机缓冲满时一次 write 会阻塞几十秒到几分钟，
+    这期间不读客户端 socket，Windows 打印后台的发送缓冲被填满后会直接
+    RST（[Errno 104] Connection reset by peer），整单被客户端放弃。
+    先快速收完落盘，客户端立即结束连接；慢速打印由后台队列慢慢完成。
+    """
+    global spool_seq
     ip = addr[0]
     peer = "%s:%s" % (ip, addr[1])
     started = time.time()
@@ -1929,82 +1982,147 @@ def handle_job(conn, addr):
     log("收到打印连接：%s" % peer)
 
     total = 0
-    ok = True
-    if job_lock.locked():
-        log("USB 正在打印上一个任务，%s 排队等待" % peer)
-    job_lock.acquire()
+    spool_path = None
+    upload_err = ""
     try:
-        # 设备已从系统里消失时立刻失败，别让客户端干等十几秒的 USB 超时
-        if not PRINTER_ID:
-            raise RuntimeError("尚未设置打印机 ID，请先在面板「设备设置」页扫描并保存")
-        if printer.sysfs_present() is False:
-            raise RuntimeError("打印机已拔出（USB 设备不在系统中）")
-        if not printer.is_ready():
-            if not printer.connect(silent=True):
-                raise RuntimeError("打印机未就绪")
-        # 任务开始前先问一次打印机自己的状态（缺纸 / 卡纸 / 盖板未关都能提前看到）
-        printer.query_status()
-        record["pstatus"] = format_status_brief()
         conn.settimeout(60)
-        while True:
-            try:
-                data = conn.recv(65536)
-            except socket.timeout:
-                break
-            if not data:
-                break
-            printer.write(data)
-            total += len(data)
-        # 任务写完再问一次：卡纸、缺纸这类问题通常在打印过程中才出现
-        if total:
-            printer.query_status()
-            record["pstatus"] = format_status_brief()
+        try:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            if hasattr(socket, "TCP_KEEPIDLE"):
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        except Exception:
+            pass
+        os.makedirs(SPOOL_DIR, exist_ok=True)
+        spool_path = os.path.join(SPOOL_DIR, "job_%s.spool" % os.urandom(6).hex())
+        with open(spool_path, "wb") as fh:
+            while True:
+                try:
+                    data = conn.recv(65536)
+                except socket.timeout:
+                    # RAW 协议没有显式结束标记，空闲 60 秒视为本单发完
+                    break
+                except ConnectionResetError as exc:
+                    upload_err = ("连接被客户端重置（%s）；已接收 %s，"
+                                  "通常是客户端等待打印响应超时" % (exc, fmt_bytes(total)))
+                    break
+                except OSError as exc:
+                    upload_err = "读取客户端数据失败：%s" % exc
+                    break
+                if not data:
+                    break
+                fh.write(data)
+                total += len(data)
     except Exception as exc:
-        ok = False
-        failed_brief = format_status_brief()   # 先把此刻的状态摘出来，disconnect 会清空它
-        printer.disconnect()
-        set_state(
-            usb_online=False,
-            printer_name="",
-            usb_bus="",
-            usb_addr="",
-            usb_speed="",
-            last_error=str(exc),
-        )
-        record["msg"] = str(exc) or exc.__class__.__name__
-        if failed_brief:
-            record["pstatus"] = failed_brief
-            record["msg"] += "；打印机状态：%s" % failed_brief
-        log("打印任务失败（来源 %s）：%s" % (ip, record["msg"]))
-        notify_job_fail(peer, record["msg"], total)
+        upload_err = str(exc) or exc.__class__.__name__
     finally:
-        job_lock.release()
-        time.sleep(0.5)      # 给打印机一点消化缓冲的时间，避免下一个任务立刻撞上 110
         try:
             conn.close()
         except Exception:
             pass
         with lock:
             state["active_clients"] -= 1
-            if ok and total:
-                state["jobs"] += 1
-                state["bytes"] += total
-                state["last_job_size"] = total
-            state["last_job_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        record["size"] = total
-        record["seconds"] = round(time.time() - started, 2)
-        record["ok"] = ok
-        if ok and total == 0:
-            record["msg"] = "空任务（客户端没有发送数据）"
-        elif ok:
-            record["msg"] = "成功"
-        save_jobs()
-        save_totals()
-        if ok and total == 0:
-            log("打印任务结束：来源 %s，客户端未发送任何数据，按空任务忽略" % ip)
-        else:
-            bump_daily(ok, total, ip=ip, host=record.get("host", ""))
-            log("打印任务结束：来源 %s，数据 %d 字节，结果 %s" % (ip, total, "成功" if ok else "失败"))
+
+    if total == 0 and not upload_err:
+        _remove_spool(spool_path)
+        finish_job(record, started, 0, True)
+        return
+
+    if upload_err:
+        # 上传阶段就断了：数据没进 USB，直接记失败，不占打印队列
+        _remove_spool(spool_path)
+        record["msg"] = upload_err
+        finish_job(record, started, total, False, upload_err)
+        notify_job_fail(peer, upload_err, total)
+        return
+
+    # 完整接收：入 FIFO 队列，由唯一的打印工作线程按顺序写 USB
+    with spool_cond:
+        spool_seq += 1
+        seq = spool_seq
+        spool_queue.append({
+            "path": spool_path,
+            "record": record,
+            "started": started,
+            "ip": ip,
+            "peer": peer,
+            "size": total,
+            "seq": seq,
+        })
+        ahead = len(spool_queue) - 1
+        spool_cond.notify()
+    log("已接收完整打印任务：%s，%s，加入打印队列（前面还有 %d 个任务）"
+        % (peer, fmt_bytes(total), ahead))
+
+
+def print_spool_worker():
+    """唯一写 USB 的线程：按 FIFO 取落盘任务，串行打印。
+
+    上传线程不碰 USB，所以多个客户端可以同时把数据收完；
+    这里通过 job_lock 保证同一时刻只有一个任务占用打印机。
+    """
+    while True:
+        with spool_cond:
+            while not spool_queue:
+                spool_cond.wait()
+            item = spool_queue.popleft()
+
+        path = item["path"]
+        record = item["record"]
+        started = item["started"]
+        total = item["size"]
+        ip = item["ip"]
+        peer = item["peer"]
+
+        ok = True
+        err = ""
+        job_lock.acquire()
+        try:
+            # 设备已从系统里消失时立刻失败，别让客户端干等十几秒的 USB 超时
+            if not PRINTER_ID:
+                raise RuntimeError("尚未设置打印机 ID，请先在面板「设备设置」页扫描并保存")
+            if printer.sysfs_present() is False:
+                raise RuntimeError("打印机已拔出（USB 设备不在系统中）")
+            if not printer.is_ready():
+                if not printer.connect(silent=True):
+                    raise RuntimeError("打印机未就绪")
+            # 任务开始前先问一次打印机自己的状态（缺纸 / 卡纸 / 盖板未关都能提前看到）
+            printer.query_status()
+            record["pstatus"] = format_status_brief()
+            with open(path, "rb") as fh:
+                while True:
+                    data = fh.read(65536)
+                    if not data:
+                        break
+                    printer.write(data)
+            # 任务写完再问一次：卡纸、缺纸这类问题通常在打印过程中才出现
+            if total:
+                printer.query_status()
+                record["pstatus"] = format_status_brief()
+        except Exception as exc:
+            ok = False
+            failed_brief = format_status_brief()   # 先把此刻的状态摘出来，disconnect 会清空它
+            printer.disconnect()
+            set_state(
+                usb_online=False,
+                printer_name="",
+                usb_bus="",
+                usb_addr="",
+                usb_speed="",
+                last_error=str(exc),
+            )
+            err = str(exc) or exc.__class__.__name__
+            if failed_brief:
+                err += "；打印机状态：%s" % failed_brief
+            record["msg"] = err
+            log("打印任务失败（来源 %s）：%s" % (ip, err))
+            notify_job_fail(peer, err, total)
+        finally:
+            job_lock.release()
+            time.sleep(0.5)      # 给打印机一点消化缓冲的时间，避免下一个任务立刻撞上 110
+            _remove_spool(path)
+            finish_job(record, started, total, ok, err)
 
 
 def print_server_loop():
@@ -4868,7 +4986,19 @@ if __name__ == "__main__":
         usb_port_keep_on(silent=False)
     except Exception:
         pass
+    # 上次进程退出时残留的临时任务文件无法再打印，启动时清掉，避免占磁盘
+    try:
+        os.makedirs(SPOOL_DIR, exist_ok=True)
+        for _fn in os.listdir(SPOOL_DIR):
+            if _fn.endswith(".spool"):
+                try:
+                    os.remove(os.path.join(SPOOL_DIR, _fn))
+                except OSError:
+                    pass
+    except Exception:
+        pass
     printer.connect()
+    threading.Thread(target=print_spool_worker, daemon=True).start()
     threading.Thread(target=print_server_loop, daemon=True).start()
     threading.Thread(target=watcher_loop, daemon=True).start()
     threading.Thread(target=backfill_hosts, daemon=True).start()
