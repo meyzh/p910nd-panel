@@ -1438,6 +1438,18 @@ class UsbPrinter(object):
                         if retry > limit:
                             self._fail_write(exc, tried=retry)
                             raise RuntimeError("写入 USB 失败：%s" % exc)
+                        msg = str(exc).lower()
+                        gone = (getattr(exc, "errno", None) in (5, 19, -4, -5, -19)
+                                or "no such device" in msg or "input/output error" in msg)
+                        if gone:
+                            # 设备被复位/重新枚举时句柄会立刻失效：立刻重连并重发这一块，
+                            # 不用等到超时，也别把它当成“打印机忙”。
+                            log("USB 句柄失效（%s），立即重连后继续写入第 %s / %s 字节"
+                                % (exc, fmt_bytes(offset), fmt_bytes(total)))
+                            if not self._wake_reconnect():
+                                self._fail_write(exc, tried=retry)
+                                raise RuntimeError("写入 USB 失败：设备已断开且重连失败（%s）" % exc)
+                            continue
                         if self._is_timeout(exc):
                             if busy:
                                 # 打印机只是缓冲区满、正在吐纸：干等它把数据取走，别动设备
@@ -2085,8 +2097,17 @@ def print_spool_worker():
             if printer.sysfs_present() is False:
                 raise RuntimeError("打印机已拔出（USB 设备不在系统中）")
             if not printer.is_ready():
-                if not printer.connect(silent=True):
-                    raise RuntimeError("打印机未就绪")
+                # 设备刚被复位/重新枚举时，libusb 会短暂报 ENODEV 或 open 失败。
+                # 这里给三次机会（约 4 秒），别把一单好数据直接判成“未就绪”。
+                opened = printer.connect(silent=True)
+                for _ in range(2):
+                    if opened:
+                        break
+                    time.sleep(1.2)
+                    opened = printer.connect(silent=True)
+                if not opened:
+                    raise RuntimeError("打印机未就绪（USB 设备暂时打不开，稍后重新提交即可；"
+                                       "若持续出现请检查 USB 线是否直插板载口）")
             # 任务开始前先问一次打印机自己的状态（缺纸 / 卡纸 / 盖板未关都能提前看到）
             printer.query_status()
             record["pstatus"] = format_status_brief()
@@ -2323,6 +2344,12 @@ def watcher_loop():
             time.sleep(3)
             continue
         no_id_logged = False
+        # 有任务正在占用 USB 时，守护线程一律不碰句柄：
+        # connect() 会先 _close() 现有句柄，正好会把正在打印的传输掐断，
+        # 表现就是日志里的 [Errno 19] No such device，然后整单失败。
+        if job_lock.locked():
+            time.sleep(2)
+            continue
         dev = None
         present = None
         try:
