@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/meyzh/p910nd-panel/refs/heads/main/logo.svg" width="220" alt="p910nd-panel logo">
 </p>
 
-# 🖨️ p910nd-panel
+# 🖨️ p910nd-panel 把一台 USB 打印机变成网络打印机
 
 ![](https://raw.githubusercontent.com/meyzh/p910nd-panel/refs/heads/main/img.png)
 
